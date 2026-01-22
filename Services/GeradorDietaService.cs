@@ -1,7 +1,6 @@
 ﻿using Bodylab.Models.DTOs;
 using BodyLab.Data;
 using BodyLab.Models.DTOs;
-using BodyLab.Models.Enums;
 using BodyLab.Services.Interfaces;
 
 namespace BodyLab.Services;
@@ -13,21 +12,31 @@ public class GeradorDietaService : IGeradorDietaService
         var refeicoes = new List<RefeicaoDto>();
         var nomesRefeicoes = ObterNomesRefeicoes(entrada.RefeicoesDia);
 
-        // Calcular macros por refeição (distribuição igual por enquanto)
-        var proteinaPorRefeicao = calculo.Macros.ProteinaGramas / entrada.RefeicoesDia;
-        var carboPorRefeicao = calculo.Macros.CarboidratoGramas / entrada.RefeicoesDia;
-        var gorduraPorRefeicao = calculo.Macros.GorduraGramas / entrada.RefeicoesDia;
+        // Distribuir macros de forma inteligente por refeição
+        var distribuicaoMacros = DistribuirMacrosPorRefeicao(
+            nomesRefeicoes,
+            calculo.Macros.ProteinaGramas,
+            calculo.Macros.CarboidratoGramas,
+            calculo.Macros.GorduraGramas
+        );
 
         for (int i = 0; i < entrada.RefeicoesDia; i++)
         {
-            var refeicao = CriarRefeicao(
-                nomesRefeicoes[i],
-                proteinaPorRefeicao,
-                carboPorRefeicao,
-                gorduraPorRefeicao
+            var nomeRefeicao = nomesRefeicoes[i];
+            var macrosRefeicao = distribuicaoMacros[i];
+
+            var refeicao = CriarRefeicaoInteligente(
+                nomeRefeicao,
+                macrosRefeicao.proteina,
+                macrosRefeicao.carboidrato,
+                macrosRefeicao.gordura
             );
+
             refeicoes.Add(refeicao);
         }
+
+        // AJUSTE FINAL: Garantir que calorias batem EXATAMENTE
+        AjustarCaloriasFinais(refeicoes, calculo);
 
         return new PlanoAlimentar
         {
@@ -38,84 +47,153 @@ public class GeradorDietaService : IGeradorDietaService
         };
     }
 
-    public PlanoAlimentar EditarRefeicao(
-        PlanoAlimentar plano,
-        string refeicaoId,
-        string alimentoId,
-        double novaQuantidade)
+    // ========================================
+    // DISTRIBUIÇÃO INTELIGENTE DE MACROS
+    // ========================================
+
+    private List<(double proteina, double carboidrato, double gordura)> DistribuirMacrosPorRefeicao(
+        List<string> refeicoes,
+        double proteinaTotal,
+        double carboTotal,
+        double gorduraTotal)
     {
-        // Encontrar refeição
-        var refeicao = plano.Refeicoes.FirstOrDefault(r => r.Id == refeicaoId);
-        if (refeicao == null)
-            throw new Exception("Refeição não encontrada");
+        var distribuicao = new List<(double, double, double)>();
 
-        // Encontrar alimento
-        var alimento = refeicao.Alimentos.FirstOrDefault(a => a.Id == alimentoId);
-        if (alimento == null)
-            throw new Exception("Alimento não encontrado");
+        // Proteína: distribuir igualmente
+        var proteinaPorRefeicao = proteinaTotal / refeicoes.Count;
 
-        // Calcular diferença de macros
-        var diferencaProteina = alimento.ProteinaGramas;
-        var diferencaCarbo = alimento.CarboidratoGramas;
-        var diferencaGordura = alimento.GorduraGramas;
+        // Gordura: distribuir igualmente
+        var gorduraPorRefeicao = gorduraTotal / refeicoes.Count;
 
-        // Atualizar alimento com nova quantidade
-        var alimentoAtualizado = FoodDatabase.CriarItem(alimento.Nome, novaQuantidade);
-        alimentoAtualizado.Id = alimento.Id;
+        // Carboidrato: distribuição inteligente
+        var percentuaisCarbo = ObterPercentuaisCarboPorRefeicao(refeicoes);
 
-        // Substituir na lista
-        var index = refeicao.Alimentos.IndexOf(alimento);
-        refeicao.Alimentos[index] = alimentoAtualizado;
+        for (int i = 0; i < refeicoes.Count; i++)
+        {
+            var carboRefeicao = carboTotal * percentuaisCarbo[i];
+            distribuicao.Add((proteinaPorRefeicao, carboRefeicao, gorduraPorRefeicao));
+        }
 
-        // Calcular nova diferença
-        diferencaProteina = alimentoAtualizado.ProteinaGramas - diferencaProteina;
-        diferencaCarbo = alimentoAtualizado.CarboidratoGramas - diferencaCarbo;
-        diferencaGordura = alimentoAtualizado.GorduraGramas - diferencaGordura;
-
-        // Recalcular totais da refeição
-        RecalcularTotaisRefeicao(refeicao);
-
-        // Ajustar outras refeições para compensar (distribuir diferença)
-        AjustarOutrasRefeicoes(plano, refeicaoId, diferencaProteina, diferencaCarbo, diferencaGordura);
-
-        // Recalcular total diário
-        plano.TotalDiario = CalcularTotalDiario(plano.Refeicoes);
-
-        return plano;
+        return distribuicao;
     }
 
-    private RefeicaoDto CriarRefeicao(
-        string nome,
-        double proteina,
-        double carbo,
-        double gordura)
+    private List<double> ObterPercentuaisCarboPorRefeicao(List<string> refeicoes)
+    {
+        // Lógica: Mais carbo no café da manhã e pré-treino, menos na ceia
+        return refeicoes.Select(nome => nome switch
+        {
+            "Café da Manhã" => 0.30,  // 30% do carbo total
+            "Almoço" => 0.35,          // 35%
+            "Lanche da Tarde" => 0.20, // 20%
+            "Jantar" => 0.10,          // 10%
+            "Ceia" => 0.05,            // 5%
+            _ => 1.0 / refeicoes.Count // Distribuir igualmente se não reconhecer
+        }).ToList();
+    }
+
+    // ========================================
+    // CRIAÇÃO INTELIGENTE DE REFEIÇÃO
+    // ========================================
+
+    private RefeicaoDto CriarRefeicaoInteligente(
+        string nomeRefeicao,
+        double metaProteina,
+        double metaCarbo,
+        double metaGordura)
     {
         var alimentos = new List<ItemAlimentarDto>();
+        Random random = new Random();
 
-        // Adicionar proteína (exemplo: frango)
-        var quantidadeProteina = (proteina / 31) * 100; // 31g proteína por 100g de frango
-        alimentos.Add(FoodDatabase.CriarItem("Peito de Frango", quantidadeProteina));
+        // 1. PROTEÍNA
+        var proteinas = FoodDatabase.ObterProteinasPorRefeicao(nomeRefeicao);
+        var proteinaSelecionada = proteinas[random.Next(proteinas.Count)];
 
-        // Adicionar carboidrato (exemplo: arroz)
-        var quantidadeCarbo = (carbo / 28) * 100; // 28g carbo por 100g de arroz
-        alimentos.Add(FoodDatabase.CriarItem("Arroz Branco Cozido", quantidadeCarbo));
+        var quantidadeProteina = proteinaSelecionada.CalcularQuantidadeParaMacro(metaProteina, "proteina");
+        alimentos.Add(FoodDatabase.CriarItem(proteinaSelecionada.Nome, quantidadeProteina));
 
-        // Adicionar gordura (exemplo: azeite)
-        var quantidadeGordura = (gordura / 14) * 13; // 14g gordura por colher de azeite (13g)
-        alimentos.Add(FoodDatabase.CriarItem("Azeite Extra Virgem (1 colher)", quantidadeGordura));
+        // 2. CARBOIDRATO
+        var carboidratos = FoodDatabase.ObterCarboidratosPorRefeicao(nomeRefeicao);
+        var carboSelecionado = carboidratos[random.Next(carboidratos.Count)];
 
-        // Adicionar vegetal
-        alimentos.Add(FoodDatabase.CriarItem("Brócolis", 100));
+        var quantidadeCarbo = carboSelecionado.CalcularQuantidadeParaMacro(metaCarbo, "carboidrato");
+        alimentos.Add(FoodDatabase.CriarItem(carboSelecionado.Nome, quantidadeCarbo));
+
+        // 3. GORDURA
+        var gorduras = FoodDatabase.Gorduras.Universal;
+        var gorduraSelecionada = gorduras[random.Next(gorduras.Count)];
+
+        // Ajustar meta de gordura considerando a gordura já presente nos outros alimentos
+        var gorduraJaPresente = alimentos.Sum(a => a.GorduraGramas);
+        var gorduraFaltante = Math.Max(0, metaGordura - gorduraJaPresente);
+
+        if (gorduraFaltante > 2) // Só adiciona se faltar mais de 2g
+        {
+            var quantidadeGordura = gorduraSelecionada.CalcularQuantidadeParaMacro(gorduraFaltante, "gordura");
+            alimentos.Add(FoodDatabase.CriarItem(gorduraSelecionada.Nome, quantidadeGordura));
+        }
+
+        // 4. VEGETAIS (exceto café da manhã e lanches)
+        if (nomeRefeicao == "Almoço" || nomeRefeicao == "Jantar")
+        {
+            var vegetais = FoodDatabase.Vegetais.Universal;
+            var vegetalSelecionado = vegetais[random.Next(vegetais.Count)];
+            alimentos.Add(FoodDatabase.CriarItem(vegetalSelecionado.Nome, 100));
+        }
 
         var refeicao = new RefeicaoDto
         {
-            Nome = nome,
+            Nome = nomeRefeicao,
             Alimentos = alimentos
         };
 
         RecalcularTotaisRefeicao(refeicao);
         return refeicao;
     }
+
+    // ========================================
+    // EDIÇÃO DE REFEIÇÃO
+    // ========================================
+
+    public PlanoAlimentar EditarRefeicao(
+        PlanoAlimentar plano,
+        string refeicaoId,
+        string alimentoId,
+        double novaQuantidade)
+    {
+        var refeicao = plano.Refeicoes.FirstOrDefault(r => r.Id == refeicaoId);
+        if (refeicao == null) throw new Exception("Refeição não encontrada");
+
+        var alimento = refeicao.Alimentos.FirstOrDefault(a => a.Id == alimentoId);
+        if (alimento == null) throw new Exception("Alimento não encontrado");
+
+        // Salvar macros antigos
+        var macrosAntigos = (alimento.ProteinaGramas, alimento.CarboidratoGramas, alimento.GorduraGramas);
+
+        // Atualizar alimento
+        var alimentoAtualizado = FoodDatabase.CriarItem(alimento.Nome, novaQuantidade);
+        alimentoAtualizado.Id = alimento.Id;
+
+        var index = refeicao.Alimentos.IndexOf(alimento);
+        refeicao.Alimentos[index] = alimentoAtualizado;
+
+        // Calcular diferença
+        var diferencaProteina = alimentoAtualizado.ProteinaGramas - macrosAntigos.ProteinaGramas;
+        var diferencaCarbo = alimentoAtualizado.CarboidratoGramas - macrosAntigos.CarboidratoGramas;
+        var diferencaGordura = alimentoAtualizado.GorduraGramas - macrosAntigos.GorduraGramas;
+
+        // Recalcular totais
+        RecalcularTotaisRefeicao(refeicao);
+
+        // Compensar diferença em outras refeições
+        AjustarOutrasRefeicoes(plano, refeicaoId, diferencaProteina, diferencaCarbo, diferencaGordura);
+
+        plano.TotalDiario = CalcularTotalDiario(plano.Refeicoes);
+        return plano;
+    }
+
+    // ========================================
+    // MÉTODOS AUXILIARES
+    // ========================================
 
     private void RecalcularTotaisRefeicao(RefeicaoDto refeicao)
     {
@@ -146,21 +224,20 @@ public class GeradorDietaService : IGeradorDietaService
         var outrasRefeicoes = plano.Refeicoes.Where(r => r.Id != refeicaoEditadaId).ToList();
         if (outrasRefeicoes.Count == 0) return;
 
-        // Distribuir diferença igualmente entre outras refeições
         var ajusteProteinaPorRefeicao = -diferencaProteina / outrasRefeicoes.Count;
         var ajusteCarboPorRefeicao = -diferencaCarbo / outrasRefeicoes.Count;
         var ajusteGorduraPorRefeicao = -diferencaGordura / outrasRefeicoes.Count;
 
         foreach (var refeicao in outrasRefeicoes)
         {
-            // Ajustar proporcionalmente o primeiro alimento de cada tipo
+            // Ajustar primeiro alimento de proteína
             var alimentoProteina = refeicao.Alimentos.FirstOrDefault();
-            if (alimentoProteina != null && ajusteProteinaPorRefeicao != 0)
+            if (alimentoProteina != null && Math.Abs(ajusteProteinaPorRefeicao) > 1)
             {
-                var novaQuantidade = alimentoProteina.Quantidade * (1 + ajusteProteinaPorRefeicao / alimentoProteina.ProteinaGramas);
-                var alimentoAtualizado = FoodDatabase.CriarItem(alimentoProteina.Nome, Math.Max(10, novaQuantidade));
-                alimentoAtualizado.Id = alimentoProteina.Id;
-                refeicao.Alimentos[0] = alimentoAtualizado;
+                var novaQuantidade = alimentoProteina.Quantidade * (1 + ajusteProteinaPorRefeicao / Math.Max(1, alimentoProteina.ProteinaGramas));
+                var atualizado = FoodDatabase.CriarItem(alimentoProteina.Nome, Math.Max(10, novaQuantidade));
+                atualizado.Id = alimentoProteina.Id;
+                refeicao.Alimentos[0] = atualizado;
             }
 
             RecalcularTotaisRefeicao(refeicao);
@@ -169,14 +246,89 @@ public class GeradorDietaService : IGeradorDietaService
 
     private List<string> ObterNomesRefeicoes(int quantidade)
     {
-        var nomes = new List<string>
-        {
-            "Café da Manhã",
-            "Almoço",
-            "Lanche da Tarde",
-            "Jantar",
-            "Ceia"
-        };
+        var nomes = new List<string> { "Café da Manhã", "Almoço", "Lanche da Tarde", "Jantar", "Ceia" };
         return nomes.Take(quantidade).ToList();
+    }
+
+    // ========================================
+    // AJUSTE FINAL DE CALORIAS
+    // ========================================
+
+    private void AjustarCaloriasFinais(List<RefeicaoDto> refeicoes, ResultadoNutricional calculo)
+    {
+        var totalAtual = CalcularTotalDiario(refeicoes);
+
+        // Calcular diferenças
+        var diferencaProteina = calculo.Macros.ProteinaGramas - totalAtual.ProteinaGramas;
+        var diferencaCarbo = calculo.Macros.CarboidratoGramas - totalAtual.CarboidratoGramas;
+        var diferencaGordura = calculo.Macros.GorduraGramas - totalAtual.GorduraGramas;
+
+        // Tolerância de 5g por macro (equivalente a ~20-45 kcal)
+        var tolerancia = 5.0;
+
+        // Ajustar CARBOIDRATO (mais fácil de ajustar)
+        if (Math.Abs(diferencaCarbo) > tolerancia)
+        {
+            AjustarMacroNaRefeicao(refeicoes, "carboidrato", diferencaCarbo);
+        }
+
+        // Ajustar PROTEÍNA
+        if (Math.Abs(diferencaProteina) > tolerancia)
+        {
+            AjustarMacroNaRefeicao(refeicoes, "proteina", diferencaProteina);
+        }
+
+        // Ajustar GORDURA
+        if (Math.Abs(diferencaGordura) > tolerancia)
+        {
+            AjustarMacroNaRefeicao(refeicoes, "gordura", diferencaGordura);
+        }
+
+        // Recalcular totais após ajustes
+        foreach (var refeicao in refeicoes)
+        {
+            RecalcularTotaisRefeicao(refeicao);
+        }
+    }
+
+    private void AjustarMacroNaRefeicao(List<RefeicaoDto> refeicoes, string tipoMacro, double diferenca)
+    {
+        // Priorizar ajustar na maior refeição (geralmente almoço)
+        var refeicaoAlvo = refeicoes.OrderByDescending(r => r.CaloriasTotais).First();
+
+        // Encontrar alimento do tipo correto
+        var alimentoParaAjustar = tipoMacro switch
+        {
+            "proteina" => refeicaoAlvo.Alimentos.OrderByDescending(a => a.ProteinaGramas).FirstOrDefault(),
+            "carboidrato" => refeicaoAlvo.Alimentos.OrderByDescending(a => a.CarboidratoGramas).FirstOrDefault(),
+            "gordura" => refeicaoAlvo.Alimentos.OrderByDescending(a => a.GorduraGramas).FirstOrDefault(),
+            _ => null
+        };
+
+        if (alimentoParaAjustar == null) return;
+
+        // Calcular nova quantidade
+        var macroAtual = tipoMacro switch
+        {
+            "proteina" => alimentoParaAjustar.ProteinaGramas,
+            "carboidrato" => alimentoParaAjustar.CarboidratoGramas,
+            "gordura" => alimentoParaAjustar.GorduraGramas,
+            _ => 0
+        };
+
+        if (macroAtual == 0) return;
+
+        var fatorAjuste = (macroAtual + diferenca) / macroAtual;
+        var novaQuantidade = alimentoParaAjustar.Quantidade * fatorAjuste;
+
+        // Garantir quantidade mínima
+        novaQuantidade = Math.Max(10, novaQuantidade);
+
+        // Atualizar alimento
+        var alimentoAtualizado = FoodDatabase.CriarItem(alimentoParaAjustar.Nome, novaQuantidade);
+        alimentoAtualizado.Id = alimentoParaAjustar.Id;
+
+        var index = refeicaoAlvo.Alimentos.IndexOf(alimentoParaAjustar);
+        refeicaoAlvo.Alimentos[index] = alimentoAtualizado;
     }
 }
